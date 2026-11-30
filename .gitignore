@@ -11,3 +11,5 @@ venv/
 
 # Local user config for tests
 tests/local_user_config.json
+
+.pytest_cache/
