@@ -11,6 +11,8 @@ from time import sleep
 from typing import Dict, Any, List
 from xml.etree import ElementTree as ET
 
+from xml.sax.saxutils import escape as xml_escape
+
 from docutils import nodes
 from docutils.nodes import Node, image as docutils_image
 from docutils.parsers.rst import directives
@@ -20,12 +22,13 @@ from sphinx.builders import Builder
 from sphinx.config import Config, ENUM
 from sphinx.directives.patches import Figure
 from sphinx.errors import SphinxError
+from sphinx.transforms.post_transforms import SphinxPostTransform
 from sphinx.transforms.post_transforms.images import ImageConverter, get_filename_for
 from sphinx.util import logging
 from sphinx.util.docutils import SphinxDirective
 from sphinx.util.fileutil import copy_asset
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +120,129 @@ class DrawIOImage(DrawIOBase, Image):
 class DrawIOFigure(DrawIOBase, Figure):
     option_spec = Figure.option_spec.copy()
     option_spec.update(DrawIOBase.option_spec)
+
+
+def _detect_drawio_confluence_caps(app: Sphinx) -> tuple[str | None, bool]:
+    try:
+        from doxtr_theme_core.confluence import detect_confluence_capabilities
+
+        caps = detect_confluence_capabilities(app)
+        return caps.drawio_macro, caps.supports_svg
+    except ImportError:
+        cfg = app.config
+        plugins = getattr(cfg, "doxtr_confluence_plugins", None) or {}
+        val = plugins.get("drawio") if isinstance(plugins, dict) else None
+        macro = (
+            "drawio"
+            if val is True
+            else (str(val).strip() if isinstance(val, str) and val.strip() else None)
+        )
+        raw_svg = getattr(cfg, "doxtr_confluence_svg", "auto")
+        if isinstance(raw_svg, bool):
+            supports_svg = raw_svg
+        elif isinstance(raw_svg, str) and raw_svg.strip().lower() in {"true", "1", "yes", "svg"}:
+            supports_svg = True
+        elif isinstance(raw_svg, str) and raw_svg.strip().lower() in {"false", "0", "no", "png", "none"}:
+            supports_svg = False
+        else:
+            editor = str(getattr(cfg, "confluence_editor", "") or "").lower()
+            is_cloud = bool(getattr(cfg, "confluence_cloud", False))
+            supports_svg = editor != "v2" and not is_cloud
+        return macro, supports_svg
+
+
+def _build_drawio_macro(
+    diagram_name: str,
+    *,
+    display_name: str,
+    macro_name: str = "drawio",
+    page_index: Any = None,
+    page_name: Any = None,
+) -> str:
+    try:
+        from doxtr_theme_core.confluence import build_drawio_confluence_macro
+
+        return build_drawio_confluence_macro(
+            diagram_name,
+            display_name=display_name,
+            macro_name=macro_name,
+            page_index=page_index,
+            page_name=page_name,
+        )
+    except ImportError:
+        safe_macro = xml_escape(macro_name or "drawio", {'"': "&quot;"})
+        params = [
+            f'<ac:parameter ac:name="diagramName">{xml_escape(diagram_name)}</ac:parameter>',
+            f'<ac:parameter ac:name="diagramDisplayName">{xml_escape(display_name)}</ac:parameter>',
+            '<ac:parameter ac:name="simple">0</ac:parameter>',
+            '<ac:parameter ac:name="lbox">1</ac:parameter>',
+        ]
+        if page_name:
+            params.append(f'<ac:parameter ac:name="pageName">{xml_escape(str(page_name))}</ac:parameter>')
+        elif page_index is not None:
+            params.append(f'<ac:parameter ac:name="pageIndex">{int(page_index)}</ac:parameter>')
+        return (
+            f'<ac:structured-macro ac:name="{safe_macro}" ac:schema-version="1">'
+            f"{''.join(params)}"
+            "</ac:structured-macro>"
+        )
+
+
+class DrawIOConfluencePostTransform(SphinxPostTransform):
+    """Export ``.drawio`` source attachments/macros or SVG to Confluence before rasterization."""
+
+    default_priority = 150
+    builders = ("confluence", "singleconfluence")
+
+    def run(self, **kwargs: Any) -> None:
+        mode = str(getattr(self.config, "drawio_confluence_mode", "auto") or "auto").strip().lower()
+        macro_cfg = str(getattr(self.config, "drawio_confluence_macro", "drawio") or "drawio")
+        detected_macro, supports_svg = _detect_drawio_confluence_caps(self.app)
+        builder = getattr(self.app, "builder", None)
+        explicit_builder_fmt = (
+            getattr(self.config, "drawio_builder_export_format", {}) or {}
+        ).get(getattr(builder, "name", "confluence"))
+
+        for node in list(self.document.findall(docutils_image)):
+            if "drawio" not in node.get("classes", []):
+                continue
+
+            use_macro = mode == "macro" or (mode == "auto" and detected_macro is not None)
+            if use_macro:
+                candidates = node.get("candidates") or {}
+                src_uri = (
+                    candidates.get("application/x-drawio")
+                    or candidates.get("*")
+                    or node.get("uri")
+                )
+                if not src_uri:
+                    continue
+                src_path = Path(self.app.srcdir) / str(src_uri)
+                if not src_path.is_file():
+                    continue
+                assets = getattr(builder, "assets", None)
+                if assets is None or not callable(getattr(assets, "add", None)):
+                    continue
+                attachment_key, _ = assets.add(str(src_path), self.env.docname)
+                macro_xml = _build_drawio_macro(
+                    str(attachment_key),
+                    display_name=src_path.name,
+                    macro_name=detected_macro or macro_cfg,
+                    page_index=node.get("page-index"),
+                    page_name=node.get("page-name"),
+                )
+                node.replace_self(nodes.raw("", macro_xml, format="confluence_storage"))
+                continue
+
+            if mode == "svg" or (
+                mode == "auto"
+                and supports_svg
+                and not node.get("format")
+                and not explicit_builder_fmt
+            ):
+                node["format"] = "svg"
+            elif mode == "png" and not node.get("format"):
+                node["format"] = "png"
 
 
 OPTIONAL_UNIQUES = {
@@ -447,6 +573,14 @@ def setup(app: Sphinx) -> Dict[str, Any]:
     )
     app.add_config_value("drawio_disable_gpu", False, "html", ENUM(True, False))
     app.add_config_value("drawio_no_sandbox", False, "html", ENUM(True, False))
+    app.add_config_value(
+        "drawio_confluence_mode",
+        "auto",
+        "env",
+        ENUM("auto", "macro", "svg", "png"),
+    )
+    app.add_config_value("drawio_confluence_macro", "drawio", "env")
+    app.add_post_transform(DrawIOConfluencePostTransform)
 
     # Add CSS file to the HTML static path for add_css_file
     app.connect("build-finished", on_build_finished)
